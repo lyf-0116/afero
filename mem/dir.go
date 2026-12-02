@@ -19,10 +19,15 @@ type Dir interface {
 	Files() []*FileData
 	Add(*FileData)
 	Remove(*FileData)
+	RemoveByName(string)
 }
 
 func RemoveFromMemDir(dir *FileData, f *FileData) {
 	dir.memDir.Remove(f)
+}
+
+func RemoveFromMemDirByName(dir *FileData, name string) {
+	dir.memDir.RemoveByName(name)
 }
 
 func AddToMemDir(dir *FileData, f *FileData) {

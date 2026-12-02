@@ -11,6 +11,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/spf13/afero/mem"
 )
 
 func TestNormalizePath(t *testing.T) {
@@ -1191,6 +1193,140 @@ func TestMemMapFsFileNameKeepsRelativeName(t *testing.T) {
 		f.Close()
 		if f.Name() != filepath.Clean(name) {
 			t.Fatalf("got %q, want %q", f.Name(), filepath.Clean(name))
+		}
+	}
+}
+
+func TestMemMapFsRemoveDirectoryRecursively(t *testing.T) {
+	fs := NewMemMapFs()
+	if err := fs.MkdirAll("/data/nested", 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := WriteFile(fs, "/data/a", []byte("a"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := WriteFile(fs, "/data/nested/b", []byte("b"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := fs.Remove("/data"); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"/data", "/data/a", "/data/nested", "/data/nested/b"} {
+		if _, err := fs.Open(name); !os.IsNotExist(err) {
+			t.Errorf("Open(%q) = %v; want not exist", name, err)
+		}
+	}
+	if err := fs.Remove("/data/a"); !os.IsNotExist(err) {
+		t.Errorf("Remove(%q) = %v; want not exist", "/data/a", err)
+	}
+}
+
+func TestMemMapFsRemoveMissingParentReturnsError(t *testing.T) {
+	fs := &MemMapFs{}
+	if err := WriteFile(fs, "/data/a", []byte("a"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	fs.mu.Lock()
+	delete(fs.getData(), normalizePath("/data"))
+	fs.mu.Unlock()
+
+	if err := fs.Remove("/data/a"); err == nil {
+		t.Fatal("Remove with a missing parent returned nil")
+	}
+	if _, err := fs.Open("/data/a"); err != nil {
+		t.Fatalf("Remove should not delete the file after an error: %v", err)
+	}
+}
+
+func TestMemMapFsUnregisterUsesStoredParentName(t *testing.T) {
+	fs := &MemMapFs{}
+	if err := WriteFile(fs, "/data/a", []byte("a"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	fs.mu.Lock()
+	file := fs.getData()[normalizePath("/data/a")]
+	mem.ChangeFileName(file, normalizePath("/data/b"))
+	fs.mu.Unlock()
+
+	if err := fs.Remove("/data/a"); err != nil {
+		t.Fatal(err)
+	}
+	entries, err := ReadDir(fs, "/data")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != 0 {
+		t.Fatalf("ReadDir(/data) = %v; want no entries", entries)
+	}
+}
+
+func TestMemMapFsRenameMissingParentDoesNotDeadlock(t *testing.T) {
+	fs := &MemMapFs{}
+	if err := WriteFile(fs, "/data/a", []byte("a"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	fs.mu.Lock()
+	delete(fs.getData(), normalizePath("/data"))
+	fs.mu.Unlock()
+
+	if err := fs.Rename("/data/a", "/data/b"); err == nil {
+		t.Fatal("Rename with a missing parent returned nil")
+	}
+	if _, err := fs.Open("/"); err != nil {
+		t.Fatalf("Open after failed Rename: %v", err)
+	}
+}
+
+func TestMemMapFsConcurrentRenameSameSource(t *testing.T) {
+	const contenders = 16
+	for round := 0; round < 8; round++ {
+		fs := NewMemMapFs()
+		if err := fs.MkdirAll("/source/nested", 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := WriteFile(fs, "/source/nested/payload", []byte("contents"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		start := make(chan struct{})
+		type result struct {
+			destination string
+			err         error
+		}
+		results := make(chan result, contenders)
+		for i := 0; i < contenders; i++ {
+			go func(i int) {
+				<-start
+				destination := fmt.Sprintf("/destination-%d", i)
+				results <- result{destination, fs.Rename("/source", destination)}
+			}(i)
+		}
+		close(start)
+
+		winner := ""
+		winners := 0
+		for i := 0; i < contenders; i++ {
+			r := <-results
+			if r.err == nil {
+				winners++
+				winner = r.destination
+			} else if !os.IsNotExist(r.err) {
+				t.Fatalf("Rename(%q): %v; want not exist", r.destination, r.err)
+			}
+		}
+		if winners != 1 {
+			t.Fatalf("successful Rename calls = %d; want 1", winners)
+		}
+		if _, err := fs.Open("/source"); !os.IsNotExist(err) {
+			t.Fatalf("Open(source) = %v; want not exist", err)
+		}
+		data, err := ReadFile(fs, filepath.Join(winner, "nested", "payload"))
+		if err != nil || string(data) != "contents" {
+			t.Fatalf("winner contents = %q, %v; want contents, nil", data, err)
 		}
 	}
 }

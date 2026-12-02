@@ -17,9 +17,12 @@ import "sort"
 
 type DirMap map[string]*FileData
 
-func (m DirMap) Len() int           { return len(m) }
-func (m DirMap) Add(f *FileData)    { m[f.name] = f }
-func (m DirMap) Remove(f *FileData) { delete(m, f.name) }
+func (m DirMap) Len() int        { return len(m) }
+func (m DirMap) Add(f *FileData) { m[f.name] = f }
+func (m DirMap) Remove(f *FileData) {
+	m.RemoveByName(f.name)
+}
+func (m DirMap) RemoveByName(name string) { delete(m, name) }
 func (m DirMap) Files() (files []*FileData) {
 	for _, f := range m {
 		files = append(files, f)

@@ -16,7 +16,6 @@ package afero
 import (
 	"fmt"
 	"io"
-	"log"
 	"os"
 	"path/filepath"
 	"sort"
@@ -70,19 +69,27 @@ func (m *MemMapFs) unRegisterWithParent(fileName string) error {
 	if err != nil {
 		return err
 	}
-	parent := m.findParent(f)
+	if f == nil {
+		return ErrFileNotFound
+	}
+
+	parent := m.findParentByName(fileName)
 	if parent == nil {
-		log.Panic("parent of ", f.Name(), " is nil")
+		return fmt.Errorf("parent of %s is nil", f.Name())
 	}
 
 	parent.Lock()
-	mem.RemoveFromMemDir(parent, f)
+	mem.RemoveFromMemDirByName(parent, fileName)
 	parent.Unlock()
 	return nil
 }
 
 func (m *MemMapFs) findParent(f *mem.FileData) *mem.FileData {
-	pdir, _ := filepath.Split(f.Name())
+	return m.findParentByName(f.Name())
+}
+
+func (m *MemMapFs) findParentByName(name string) *mem.FileData {
+	pdir, _ := filepath.Split(name)
 	pdir = filepath.Clean(pdir)
 	pfile, err := m.lockfreeOpen(pdir)
 	if err != nil {
@@ -94,8 +101,12 @@ func (m *MemMapFs) findParent(f *mem.FileData) *mem.FileData {
 func (m *MemMapFs) findDescendants(name string) []*mem.FileData {
 	fData := m.getData()
 	descendants := make([]*mem.FileData, 0, len(fData))
+	prefix := name + FilePathSeparator
+	if name == FilePathSeparator {
+		prefix = FilePathSeparator
+	}
 	for p, dFile := range fData {
-		if strings.HasPrefix(p, name+FilePathSeparator) {
+		if p != name && strings.HasPrefix(p, prefix) {
 			descendants = append(descendants, dFile)
 		}
 	}
@@ -107,6 +118,32 @@ func (m *MemMapFs) findDescendants(name string) []*mem.FileData {
 	})
 
 	return descendants
+}
+
+func (m *MemMapFs) findDescendantNames(name string) []string {
+	if name == "" {
+		return nil
+	}
+
+	fData := m.getData()
+	prefix := name + FilePathSeparator
+	if name == FilePathSeparator {
+		prefix = FilePathSeparator
+	}
+	names := make([]string, 0, len(fData))
+	for p := range fData {
+		if p == name || strings.HasPrefix(p, prefix) {
+			names = append(names, p)
+		}
+	}
+
+	sort.Slice(names, func(i, j int) bool {
+		cur := len(strings.Split(names[i], FilePathSeparator))
+		next := len(strings.Split(names[j], FilePathSeparator))
+		return cur > next
+	})
+
+	return names
 }
 
 func (m *MemMapFs) registerWithParent(f *mem.FileData, perm os.FileMode) {
@@ -317,14 +354,18 @@ func (m *MemMapFs) Remove(name string) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
-	if _, ok := m.getData()[name]; ok {
-		err := m.unRegisterWithParent(name)
-		if err != nil {
+	if _, ok := m.getData()[name]; !ok {
+		return &os.PathError{Op: "remove", Path: name, Err: os.ErrNotExist}
+	}
+
+	names := m.findDescendantNames(name)
+	for _, descendant := range names {
+		if err := m.unRegisterWithParent(descendant); err != nil {
 			return &os.PathError{Op: "remove", Path: name, Err: err}
 		}
-		delete(m.getData(), name)
-	} else {
-		return &os.PathError{Op: "remove", Path: name, Err: os.ErrNotExist}
+	}
+	for _, descendant := range names {
+		delete(m.getData(), descendant)
 	}
 	return nil
 }
@@ -332,20 +373,14 @@ func (m *MemMapFs) Remove(name string) error {
 func (m *MemMapFs) RemoveAll(path string) error {
 	path = normalizePath(path)
 	m.mu.Lock()
-	m.unRegisterWithParent(path)
-	m.mu.Unlock()
+	defer m.mu.Unlock()
 
-	m.mu.RLock()
-	defer m.mu.RUnlock()
-
-	for p := range m.getData() {
-		if p == path || strings.HasPrefix(p, path+FilePathSeparator) {
-			m.mu.RUnlock()
-			m.mu.Lock()
-			delete(m.getData(), p)
-			m.mu.Unlock()
-			m.mu.RLock()
-		}
+	names := m.findDescendantNames(path)
+	for _, name := range names {
+		_ = m.unRegisterWithParent(name)
+	}
+	for _, name := range names {
+		delete(m.getData(), name)
 	}
 	return nil
 }
@@ -358,33 +393,30 @@ func (m *MemMapFs) Rename(oldname, newname string) error {
 		return nil
 	}
 
-	m.mu.RLock()
-	defer m.mu.RUnlock()
-	if _, ok := m.getData()[oldname]; ok {
-		m.mu.RUnlock()
-		m.mu.Lock()
-		err := m.unRegisterWithParent(oldname)
-		if err != nil {
-			return err
-		}
+	m.mu.Lock()
+	defer m.mu.Unlock()
 
-		fileData := m.getData()[oldname]
-		mem.ChangeFileName(fileData, newname)
-		m.getData()[newname] = fileData
-
-		err = m.renameDescendants(oldname, newname)
-		if err != nil {
-			return err
-		}
-
-		delete(m.getData(), oldname)
-
-		m.registerWithParent(fileData, 0)
-		m.mu.Unlock()
-		m.mu.RLock()
-	} else {
+	fileData, ok := m.getData()[oldname]
+	if !ok {
 		return &os.PathError{Op: "rename", Path: oldname, Err: ErrFileNotFound}
 	}
+
+	err := m.unRegisterWithParent(oldname)
+	if err != nil {
+		return err
+	}
+
+	mem.ChangeFileName(fileData, newname)
+	m.getData()[newname] = fileData
+
+	err = m.renameDescendants(oldname, newname)
+	if err != nil {
+		return err
+	}
+
+	delete(m.getData(), oldname)
+
+	m.registerWithParent(fileData, 0)
 	return nil
 }
 
